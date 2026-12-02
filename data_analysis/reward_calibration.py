@@ -1,17 +1,13 @@
 """
 data_analysis/reward_calibration.py — Calibration des pénalités & trajectoires de référence.
 
-Ce module prépare l'intégration de jeux de données réels :
-1. UK Road Safety (DfT) : analyse des taux de gravité / fréquence des collisions en manœuvre
-   (notamment en marche arrière vs marche avant) pour calibrer `PENALTY_REVERSE` et `PENALTY_COLLISION`.
-2. Zenodo Parking Trajectory Datasets : extraction des profils cinématiques de conducteurs
-   humains (fluidité du braquage, marges de sécurité, ratio avant/arrière) pour calibrer
-   `PENALTY_STEER_CHANGE` et comparer les trajectoires IA vs Humains.
+La calibration part de nos choix de départ (récompense B du notebook 02) :
+- marche arrière non pénalisée (STATS19, notebook 01) ;
+- marge de sécurité de 30 cm, coup de volant faiblement pénalisé, pas de pénalité de vitesse.
 
-En l'absence de fichiers CSV locaux, le module fournit des statistiques empiriques calibrées
-et des trajectoires humaines de référence réalistes respectant la cinématique bicyclette.
+Elle compare ensuite l'agent aux conducteurs réels du jeu Dragon Lake Parking (notebook 03)
+et ne change un réglage que si l'agent fait nettement moins bien que les conducteurs.
 """
-
 from __future__ import annotations
 
 import math
@@ -19,110 +15,83 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 import pandas as pd
-from sklearn.preprocessing import MinMaxScaler
 
 import config
 from env.parking_env import create_oriented_car_polygon, wrap_angle
 
 
+# Récompense de départ (nos choix, avant les données Dragon Lake Parking)
+REGLAGES_DE_BASE: Dict[str, float] = {
+    "PENALTY_REVERSE": 0.0,
+    "SAFETY_MARGIN": config.SAFETY_MARGIN,
+    "PENALTY_SAFETY_MARGIN": config.PENALTY_SAFETY_MARGIN,
+    "PENALTY_STEER_CHANGE": config.PENALTY_STEER_CHANGE,
+    "PENALTY_VITESSE_PRES_OBSTACLE": 0.0,
+}
+
+# On ne change un réglage que si l'agent fait au moins 1,5 fois "pire" que les conducteurs
+SEUIL_ECART = 1.5
+
+
 def calibrate_penalties_from_data(
-    uk_safety_df: Optional[pd.DataFrame] = None,
-    zenodo_traj_df: Optional[pd.DataFrame] = None,
-) -> Dict[str, float]:
+    humains: Dict[str, float],
+    agent: Dict[str, float],
+    base: Optional[Dict[str, float]] = None,
+) -> Tuple[Dict[str, float], List[Dict[str, Any]]]:
     """
-    Calcule les pénalités recommandées à partir des données UK Road Safety et Zenodo.
+    Recalcule les pénalités en comparant l'agent aux conducteurs de Dragon Lake Parking.
 
-    Paramètres
-    ----------
-    uk_safety_df : DataFrame optionnel contenant au moins les colonnes
-        `manoeuvre` ('Reversing' / 'Forward') et `accident_severity` (1=Fatal, 2=Serious, 3=Slight).
-    zenodo_traj_df : DataFrame optionnel contenant au moins `steer_rad` et `v`.
+    `humains` et `agent` contiennent les mêmes indicateurs (calculés de la même façon) :
+    - part_temps_sous_marge : part du temps passé à moins de SAFETY_MARGIN d'une voiture garée
+    - braquage_median_deg : variation médiane du braquage estimé toutes les 0,2 s
+    - part_trop_rapide : part du temps près des voitures (< 1,5 m) au-dessus de la vitesse
+      maximale des conducteurs à cette distance (courbe du quantile 90 %)
+    - part_gare_en_arriere : part des stationnements faits en marche arrière
 
-    Retourne
-    --------
-    dict avec `PENALTY_STEP`, `PENALTY_REVERSE`, `PENALTY_STEER_CHANGE`, `PENALTY_COLLISION`.
+    Retourne les nouveaux réglages et la liste des décisions (paramètre, avant, après, raison).
     """
-    # Valeurs de référence issues de l'analyse préalable UK DfT / Zenodo
-    reverse_risk_ratio = 5.0   # Risque relatif en marche arrière ~5x le coût d'un pas standard
-    steer_jerk_factor = 1.0    # Poids normalisé de la fluidité de braquage
-    collision_severity_weight = 100.0
+    reglages = dict(REGLAGES_DE_BASE if base is None else base)
+    decisions: List[Dict[str, Any]] = []
 
-    if uk_safety_df is not None and not uk_safety_df.empty:
-        df = uk_safety_df.copy()
-        if {"manoeuvre", "accident_severity"}.issubset(df.columns):
-            # Score de gravité inversé : 1 (Fatal) -> poids élevé, 3 (Slight) -> poids faible
-            df["severity_score"] = 4.0 - pd.to_numeric(
-                df["accident_severity"], errors="coerce"
-            ).fillna(3.0)
+    def decider(param: str, nouveau: float, raison: str) -> None:
+        decisions.append({"Paramètre": param, "Avant": reglages[param], "Après": nouveau, "Raison": raison})
+        reglages[param] = nouveau
 
-            rev_mask = df["manoeuvre"].astype(str).str.contains("revers", case=False, na=False)
-            fwd_mask = ~rev_mask
+    # 1. Marge de sécurité : on ne la renforce que si l'agent passe plus de temps près des voitures
+    r = agent["part_temps_sous_marge"] / max(humains["part_temps_sous_marge"], 1e-6)
+    if r > SEUIL_ECART:
+        decider("PENALTY_SAFETY_MARGIN", round(reglages["PENALTY_SAFETY_MARGIN"] * r, 2),
+                f"l'agent passe {r:.1f} fois plus de temps que les conducteurs à moins de {reglages['SAFETY_MARGIN']:.2f} m")
+    else:
+        decider("PENALTY_SAFETY_MARGIN", reglages["PENALTY_SAFETY_MARGIN"],
+                f"inchangée, l'agent passe moins de temps près des voitures que les conducteurs (rapport {r:.2f})")
 
-            rev_risk = df.loc[rev_mask, "severity_score"].mean() if rev_mask.any() else 2.5
-            fwd_risk = df.loc[fwd_mask, "severity_score"].mean() if fwd_mask.any() else 1.0
-            ratio = float(np.clip(rev_risk / max(fwd_risk, 1e-3), 2.0, 10.0))
-            reverse_risk_ratio = ratio
+    # 2. Coup de volant : on multiplie la pénalité par l'écart agent / conducteurs
+    r = agent["braquage_median_deg"] / max(humains["braquage_median_deg"], 1e-6)
+    if r > SEUIL_ECART:
+        decider("PENALTY_STEER_CHANGE", round(reglages["PENALTY_STEER_CHANGE"] * r, 2),
+                f"l'agent change de braquage {r:.1f} fois plus vite que les conducteurs")
+    else:
+        decider("PENALTY_STEER_CHANGE", reglages["PENALTY_STEER_CHANGE"], f"inchangée (rapport {r:.2f})")
 
-            # Normalisation scikit-learn de la gravité globale pour ajuster PENALTY_COLLISION
-            scaler = MinMaxScaler(feature_range=(80.0, 140.0))
-            scaled = scaler.fit_transform(df[["severity_score"]].values)
-            collision_severity_weight = float(np.mean(scaled))
+    # 3. Vitesse près des voitures : nouvelle pénalité si l'agent dépasse souvent la vitesse des conducteurs
+    r = agent["part_trop_rapide"] / max(humains["part_trop_rapide"], 1e-6)
+    if r > SEUIL_ECART:
+        decider("PENALTY_VITESSE_PRES_OBSTACLE", config.PENALTY_VITESSE_PRES_OBSTACLE,
+                f"l'agent dépasse la vitesse des conducteurs {r:.1f} fois plus souvent")
+    else:
+        decider("PENALTY_VITESSE_PRES_OBSTACLE", reglages["PENALTY_VITESSE_PRES_OBSTACLE"], f"inchangée (rapport {r:.2f})")
 
-    if zenodo_traj_df is not None and not zenodo_traj_df.empty:
-        zdf = zenodo_traj_df.copy()
-        if "steer_rad" in zdf.columns:
-            steer_diffs = np.abs(np.diff(zdf["steer_rad"].to_numpy(dtype=float)))
-            mean_jerk = float(np.mean(steer_diffs)) if len(steer_diffs) > 0 else 0.05
-            # Plus les conducteurs humains braquent doucement, plus on pénalise les à-coups
-            steer_jerk_factor = float(np.clip(0.05 / max(mean_jerk, 0.01), 0.5, 2.5))
+    # 4. Marche arrière : non pénalisée au départ, les données servent seulement à le vérifier
+    decider("PENALTY_REVERSE", reglages["PENALTY_REVERSE"],
+            f"toujours 0, {humains['part_gare_en_arriere']:.0%} des conducteurs se garent en marche arrière")
 
-    penalty_step = config.PENALTY_STEP
-    penalty_reverse = round(penalty_step * reverse_risk_ratio, 3)
-    penalty_steer_change = round(config.PENALTY_STEER_CHANGE * steer_jerk_factor, 3)
-    penalty_collision = -round(abs(collision_severity_weight), 1)
-
-    return {
-        "PENALTY_STEP": penalty_step,
-        "PENALTY_REVERSE": penalty_reverse,
-        "PENALTY_STEER_CHANGE": penalty_steer_change,
-        "PENALTY_COLLISION": penalty_collision,
-        "reverse_risk_ratio": round(reverse_risk_ratio, 2),
-    }
+    return reglages, decisions
 
 
-def get_calibration_report(
-    uk_safety_df: Optional[pd.DataFrame] = None,
-    zenodo_traj_df: Optional[pd.DataFrame] = None,
-) -> pd.DataFrame:
-    """Retourne un tableau récapitulatif pédagogique de la calibration des paramètres."""
-    calibrated = calibrate_penalties_from_data(uk_safety_df, zenodo_traj_df)
-    rows = [
-        {
-            "Paramètre": "PENALTY_STEP",
-            "Valeur actuelle": config.PENALTY_STEP,
-            "Valeur calibrée": calibrated["PENALTY_STEP"],
-            "Source empirique": "Coût temporel standard (dt = 0.2s)",
-        },
-        {
-            "Paramètre": "PENALTY_REVERSE",
-            "Valeur actuelle": config.PENALTY_REVERSE,
-            "Valeur calibrée": calibrated["PENALTY_REVERSE"],
-            "Source empirique": f"UK Road Safety DfT (ratio risque recul = x{calibrated['reverse_risk_ratio']})",
-        },
-        {
-            "Paramètre": "PENALTY_STEER_CHANGE",
-            "Valeur actuelle": config.PENALTY_STEER_CHANGE,
-            "Valeur calibrée": calibrated["PENALTY_STEER_CHANGE"],
-            "Source empirique": "Zenodo Driving Trajectories (variation |Δδ|)",
-        },
-        {
-            "Paramètre": "PENALTY_COLLISION",
-            "Valeur actuelle": config.PENALTY_COLLISION,
-            "Valeur calibrée": calibrated["PENALTY_COLLISION"],
-            "Source empirique": "UK Road Safety DfT (gravité des chocs urbains)",
-        },
-    ]
-    return pd.DataFrame(rows)
+def get_calibration_report(decisions: List[Dict[str, Any]]) -> pd.DataFrame:
+    """Tableau des décisions de calibration (pour l'interface et le notebook)."""
+    return pd.DataFrame(decisions)
 
 
 def generate_human_reference_trajectory(
@@ -132,7 +101,7 @@ def generate_human_reference_trajectory(
     """
     Génère une trajectoire de référence humaine réaliste compatible avec la géométrie du parking.
 
-    Cette trajectoire suit un profil cinématique réaliste inspiré des enregistrements Zenodo
+    Trajectoire tracée à la main à partir de quelques points (ce ne sont pas des données réelles), utilisée seulement pour l'affichage. Elle suit un profil cinématique plausible
     (vitesse modérée, braquage progressif, faible recours à la marche arrière).
     """
     if "droite" in scenario.lower():

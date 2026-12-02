@@ -1,53 +1,48 @@
-# ParkRL — Stationnement Automatique par Deep Reinforcement Learning
+# ParkRL, un agent qui apprend à se garer
 
-**ParkRL** est une application Python complète permettant d'entraîner, d'évaluer et de visualiser un agent de **Deep Reinforcement Learning (PPO via Stable-Baselines3)** capable de garer un véhicule de manière fluide dans un parking simulé en espace continu (**Gymnasium + Shapely**).
+Gaël Cases et Chayane Kha, ESIEE Paris, cours IA, Deep Learning et apprentissage par renforcement.
 
----
+Un agent PPO apprend à se garer dans un parking simulé en continu (Gymnasium, Shapely, modèle bicyclette, 16 capteurs type LiDAR). Sa récompense est réglée avec deux jeux de données réels, STATS19 pour la gravité des collisions et Dragon Lake Parking pour comparer l'agent à de vrais conducteurs. Tout le travail est expliqué dans le notebook `notebooks/ParkRL.ipynb`, avec ses versions HTML et PDF dans le même dossier.
 
-## Architecture du projet
+## Organisation
 
 ```text
-parkrl/
-├── requirements.txt          # Dépendances du projet
-├── config.py                 # Paramètres globaux (dimensions, cinématique, pénalités)
-├── env/
-│   ├── __init__.py
-│   └── parking_env.py        # Environnement continu Gymnasium (modèle bicyclette + LiDAR Shapely)
-├── agent/
-│   ├── __init__.py
-│   └── deep_rl_agent.py      # Entraînement, évaluation Critique et sauvegarde/chargement PPO
-├── data_analysis/
-│   ├── __init__.py
-│   └── reward_calibration.py # Calibration empirique (UK Road Safety & Zenodo) et métriques
-├── models/
-│   └── ppo_parking_default.zip # Modèle PPO pré-entraîné pour démonstration immédiate
-├── app.py                    # Interface Web interactive Streamlit
-└── README.md                 # Documentation et instructions de lancement
+config.py                     paramètres du parking, de la voiture et de la récompense
+env/parking_env.py            environnement Gymnasium
+agent/deep_rl_agent.py        agent PPO (Stable-Baselines3)
+data_analysis/                calibration des pénalités à partir des données
+data/penalties.json           réglages issus de STATS19 et de Dragon Lake, lus par l'environnement
+data/dlp/                     manoeuvres extraites de Dragon Lake Parking (manoeuvres.csv, points.csv)
+models/                       modèles entraînés, le modèle de la démo est ppo_parking_default.zip
+notebooks/ParkRL.ipynb        notebook du rendu
+notebooks/archives/           anciennes versions des notebooks, dont celle faite avec IBM Bob
+train_compare.py              entraînements des récompenses A et B
+train_zero.py                 entraînement complet depuis zéro, plusieurs parkings en parallèle
+tests/check_reward.py         tests de la récompense
+app.py                        interface Streamlit
 ```
 
----
-
-## Installation
-
-Assurez-vous de disposer de **Python 3.10+**, puis installez les dépendances :
+## Lancer la démo
 
 ```bash
-cd parkrl
 pip install -r requirements.txt
-```
-
----
-
-## Lancement de l'interface Streamlit
-
-```bash
-cd parkrl
 streamlit run app.py
 ```
 
-L'application charge automatiquement le modèle pré-entraîné `models/ppo_parking_default.zip` s'il est présent, et vous permet également :
+L'interface charge `models/ppo_parking_default.zip`, qui est le modèle final (`ppo_zero_dlp.zip`).
 
-1. **Barre latérale :** ajuster les pénalités (`PENALTY_REVERSE`, `PENALTY_STEER_CHANGE`, `REWARD_DISTANCE_FACTOR`), lancer un nouvel entraînement PPO avec barre de progression et courbe de convergence, ou charger un modèle `.zip`.
-2. **Simulateur Visuel & Raycasting :** observer l'agent pas à pas ou en animation continue avec ses **16 rayons laser (LiDAR)** colorés selon la distance, ses métriques en temps réel et la **carte de valeur Critique $V(x, y)$**.
-3. **Comparaison IA vs Conducteurs Réels (Zenodo) :** superposer la trajectoire $(x, y)$ de l'agent PPO à des trajectoires humaines de référence et comparer durée, fluidité, marge de sécurité et ratio avant/arrière.
-4. **Calibration Données Réelles :** recalculer les pénalités à partir de fichiers CSV **UK Road Safety** et **Zenodo**.
+## Réentraîner
+
+```bash
+python train_zero.py 3000000 nom
+```
+
+Le modèle est sauvegardé dans `models/ppo_zero_nom.zip` sans écraser celui de la démo. Il faut environ 20 minutes sur un PC avec une dizaine de coeurs.
+
+## Données
+
+Les fichiers bruts ne sont pas dans le dépôt car ils sont trop lourds. Pour relancer tout le notebook il faut les mettre dans `data/`.
+
+STATS19 2025, tables vehicle et collision, dans `data/stats19/` : https://www.data.gov.uk/dataset/cb7ae6f0-4be6-4935-9277-47e5ce24a11f/road-accidents-safety-data
+
+Dragon Lake Parking, enregistrements DJI_0005, 0011, 0024, 0025, 0026 et 0029, dans `data/dlp/` : https://zenodo.org/records/10084683 (licence CC0). Les manoeuvres déjà extraites sont fournies dans `data/dlp/manoeuvres.csv` et `points.csv`, donc la partie 4 du notebook se relance sans les fichiers bruts.

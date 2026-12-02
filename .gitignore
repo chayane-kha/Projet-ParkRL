@@ -2,3 +2,15 @@ __pycache__/
 *.pyc
 .venv/
 .DS_Store
+.agents/
+.claude/
+
+# Données brutes trop lourdes (liens de téléchargement dans le README)
+data/stats19/
+data/dlp/*.json
+data/dlp/_compresse/
+
+# Sauvegardes intermédiaires des entraînements
+models/zero/
+models/zero_*/
+models/ppo_zero_B_copie_reference.zip

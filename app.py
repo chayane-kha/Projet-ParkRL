@@ -10,7 +10,7 @@ Fonctionnalités principales :
 2. Simulateur Visuel & Raycasting en Temps Réel : exécution pas à pas ou animée,
    affichage des rayons LiDAR colorés, métriques de conduite et carte de valeur
    Critique (Value Function Heatmap 15x15).
-3. Comparaison IA vs Conducteurs Réels (Zenodo) : superposition des trajectoires (x, y)
+3. Comparaison IA vs trajectoire de référence tracée à la main : superposition des trajectoires (x, y)
    et tableau comparatif des métriques clés.
 """
 
@@ -34,10 +34,8 @@ import streamlit.components.v1 as components
 import config
 from agent.deep_rl_agent import DeepParkingAgent
 from data_analysis.reward_calibration import (
-    calibrate_penalties_from_data,
     compute_trajectory_metrics,
     generate_human_reference_trajectory,
-    get_calibration_report,
 )
 from env.parking_env import ContinuousParkingEnv, create_oriented_car_polygon
 
@@ -320,7 +318,7 @@ def _build_comparison_plot(
         fillcolor="rgba(46, 204, 113, 0.20)",
     )
 
-    # Trajectoire humaine (référence Zenodo)
+    # Trajectoire de référence tracée à la main (ce ne sont pas des données réelles)
     fig.add_trace(
         go.Scatter(
             x=[pt["x"] for pt in human_traj],
@@ -328,7 +326,7 @@ def _build_comparison_plot(
             mode="lines+markers",
             marker=dict(size=4),
             line=dict(color="#2ecc71", width=3, dash="dot"),
-            name="Conducteur humain (référence Zenodo)",
+            name="Trajectoire de référence (tracée à la main)",
         )
     )
 
@@ -359,7 +357,7 @@ def _build_comparison_plot(
         )
 
     fig.update_layout(
-        title="Comparaison spatiale des trajectoires (x, y) — IA vs Conducteur Réel",
+        title="Comparaison spatiale des trajectoires (x, y) — IA vs trajectoire de référence",
         xaxis_title="X (m)",
         yaxis_title="Y (m)",
         xaxis=dict(range=[0, env.width]),
@@ -585,121 +583,8 @@ def main() -> None:
     st.title("🚗 ParkRL — Stationnement Automatique par Deep Reinforcement Learning")
     st.caption(
         "Agent **PPO (Stable-Baselines3)** dans un environnement continu **Gymnasium + Shapely** "
-        "avec capteurs LiDAR, fonction de valeur Critique et calibration **UK Road Safety & Zenodo**."
+        "avec capteurs LiDAR, fonction de valeur Critique et récompense calibrée sur **STATS19** (accidents) et **Dragon Lake Parking** (vrais conducteurs)."
     )
-
-    # -----------------------------------------------------------------------
-    # SECTION 1 : BARRE LATÉRALE (Hyperparamètres & Entraînement Deep RL)
-    # -----------------------------------------------------------------------
-    with st.sidebar:
-        st.header("⚙️ Hyperparamètres & Entraînement")
-        st.info(f"**Modèle actif :** `{st.session_state.model_loaded_name}`")
-
-        if not config.DEFAULT_MODEL_PATH.exists():
-            st.warning(
-                "Aucun modèle pré-entraîné trouvé sur disque. "
-                "Cliquez sur **Entraîner le réseau PPO** (ex. 40 000 pas) pour démarrer."
-            )
-
-        st.subheader("Fonction de récompense")
-        penalty_reverse = st.slider(
-            "Pénalité marche arrière (PENALTY_REVERSE)",
-            min_value=-1.00,
-            max_value=0.00,
-            value=float(env.penalty_reverse),
-            step=0.05,
-            help="Coût supplémentaire par pas en marche arrière (risque accru d'accidents).",
-        )
-        penalty_steer = st.slider(
-            "Pénalité coup de volant (PENALTY_STEER_CHANGE)",
-            min_value=-0.50,
-            max_value=0.00,
-            value=float(env.penalty_steer_change),
-            step=0.02,
-            help="Pénalise les variations brusques d'angle de braquage.",
-        )
-        reward_dist = st.slider(
-            "Facteur rapprochement (REWARD_DISTANCE_FACTOR)",
-            min_value=0.5,
-            max_value=3.0,
-            value=float(env.reward_distance_factor),
-            step=0.1,
-        )
-        env.update_penalties(
-            penalty_reverse=penalty_reverse,
-            penalty_steer_change=penalty_steer,
-            reward_distance_factor=reward_dist,
-        )
-
-        st.subheader("Entraînement PPO")
-        total_timesteps = st.slider(
-            "Nombre de pas d'entraînement (total_timesteps)",
-            min_value=20_000,
-            max_value=400_000,
-            value=120_000,
-            step=20_000,
-        )
-
-        if st.button("🚀 Entraîner le réseau PPO", use_container_width=True, type="primary"):
-            progress_bar = st.progress(0, text="Initialisation de l'entraînement PPO...")
-            chart_placeholder = st.empty()
-
-            # Nouvel agent avec les pénalités courantes
-            trained_agent = DeepParkingAgent(env)
-
-            def _on_progress(step: int, total: int, rewards: List[float]) -> None:
-                pct = min(1.0, step / max(total, 1))
-                avg_r = np.mean(rewards[-15:]) if rewards else 0.0
-                progress_bar.progress(
-                    pct,
-                    text=f"Pas {step:,} / {total:,} ({pct*100:.0f}%) — Récompense moy. : {avg_r:.1f}",
-                )
-                if len(rewards) >= 3:
-                    chart_placeholder.plotly_chart(
-                        _build_convergence_chart(rewards), use_container_width=True
-                    )
-
-            rewards = trained_agent.train(
-                total_timesteps=total_timesteps,
-                progress_callback=_on_progress,
-            )
-            saved_path = trained_agent.save(config.DEFAULT_MODEL_PATH)
-            st.session_state.agent = trained_agent
-            st.session_state.reward_history = rewards
-            st.session_state.model_loaded_name = f"{saved_path.name} ({total_timesteps:,} pas)"
-            agent = trained_agent
-
-            obs, info = env.reset()
-            st.session_state.obs = obs
-            st.session_state.info = info
-            st.session_state.done = False
-            st.success(f"Entraînement terminé et sauvegardé dans `{saved_path.name}` !")
-
-        if st.session_state.reward_history:
-            st.plotly_chart(
-                _build_convergence_chart(st.session_state.reward_history),
-                use_container_width=True,
-            )
-
-        st.divider()
-        st.subheader("💾 Chargement d'un modèle (.zip)")
-        if config.DEFAULT_MODEL_PATH.exists():
-            if st.button("Charger le modèle pré-entraîné par défaut", use_container_width=True):
-                agent.load(config.DEFAULT_MODEL_PATH)
-                st.session_state.model_loaded_name = config.DEFAULT_MODEL_PATH.name
-                st.success("Modèle par défaut chargé !")
-
-        uploaded_zip = st.file_uploader("Ou importer un fichier modèle `.zip`", type=["zip"])
-        if uploaded_zip is not None:
-            with tempfile.NamedTemporaryFile(delete=False, suffix=".zip") as tmp:
-                tmp.write(uploaded_zip.read())
-                tmp_path = tmp.name
-            try:
-                agent.load(tmp_path)
-                st.session_state.model_loaded_name = uploaded_zip.name
-                st.success(f"Modèle `{uploaded_zip.name}` chargé avec succès.")
-            except Exception as exc:
-                st.error(f"Erreur de chargement : {exc}")
 
     # -----------------------------------------------------------------------
     # ONGLETS PRINCIPAUX
@@ -707,8 +592,8 @@ def main() -> None:
     tab_sim, tab_cmp, tab_calib = st.tabs(
         [
             "🎯 Simulateur Visuel & Raycasting",
-            "📊 Comparaison IA vs Conducteurs (Zenodo)",
-            "📈 Calibration Données Réelles (UK & Zenodo)",
+            "📊 Comparaison IA vs trajectoire de référence",
+            "📈 Réglages issus des données (STATS19 & Dragon Lake)",
         ]
     )
 
@@ -762,7 +647,7 @@ def main() -> None:
 
         # Affichage de la heatmap Critique (calculée une fois par rendu)
         heatmap_fig = _build_value_heatmap(agent, env)
-        heatmap_placeholder.plotly_chart(heatmap_fig, use_container_width=True)
+        heatmap_placeholder.plotly_chart(heatmap_fig, use_container_width=True, key="heatmap_initial")
 
         if btn_play:
             if st.session_state.done:
@@ -807,7 +692,9 @@ def main() -> None:
 
             # Rafraîchir le marqueur véhicule sur la heatmap en fin d'animation
             heatmap_placeholder.plotly_chart(
-                _build_value_heatmap(agent, env), use_container_width=True
+                _build_value_heatmap(agent, env),
+                use_container_width=True,
+                key="heatmap_after_play",
             )
         else:
             _render_metrics(st.session_state.info)
@@ -833,9 +720,9 @@ def main() -> None:
     # SECTION 3 : COMPARAISON TRAJECTOIRES IA vs CONDUCTEURS RÉELS (ZENODO)
     # -----------------------------------------------------------------------
     with tab_cmp:
-        st.subheader("Comparaison des trajectoires (x, y) : Agent PPO vs Conducteurs Humains")
+        st.subheader("Comparaison des trajectoires (x, y) : agent PPO vs trajectoire de référence tracée à la main")
         scenario = st.selectbox(
-            "Trajectoire de référence humaine (profil Zenodo) :",
+            "Trajectoire de référence (tracée à la main, pas des données réelles) :",
             [
                 "Approche fluide par la gauche (Conducteur expérimenté)",
                 "Approche fluide par la droite",
@@ -867,32 +754,32 @@ def main() -> None:
                     {
                         "Métrique": "Durée de manœuvre (s)",
                         "Agent PPO": ai_metrics["duration_s"],
-                        "Conducteur Humain (Zenodo)": human_metrics["duration_s"],
+                        "Référence tracée à la main": human_metrics["duration_s"],
                     },
                     {
                         "Métrique": "Fluidité du braquage (|Δδ| °/pas)",
                         "Agent PPO": ai_metrics["steer_smoothness_deg"],
-                        "Conducteur Humain (Zenodo)": human_metrics["steer_smoothness_deg"],
+                        "Référence tracée à la main": human_metrics["steer_smoothness_deg"],
                     },
                     {
                         "Métrique": "Marge de sécurité minimale (cm)",
                         "Agent PPO": ai_metrics["min_clearance_cm"],
-                        "Conducteur Humain (Zenodo)": human_metrics["min_clearance_cm"],
+                        "Référence tracée à la main": human_metrics["min_clearance_cm"],
                     },
                     {
                         "Métrique": "Ratio marche avant (%)",
                         "Agent PPO": ai_metrics["forward_ratio_pct"],
-                        "Conducteur Humain (Zenodo)": human_metrics["forward_ratio_pct"],
+                        "Référence tracée à la main": human_metrics["forward_ratio_pct"],
                     },
                     {
                         "Métrique": "Ratio marche arrière (%)",
                         "Agent PPO": ai_metrics["reverse_ratio_pct"],
-                        "Conducteur Humain (Zenodo)": human_metrics["reverse_ratio_pct"],
+                        "Référence tracée à la main": human_metrics["reverse_ratio_pct"],
                     },
                     {
                         "Métrique": "Distance parcourue (m)",
                         "Agent PPO": ai_metrics["path_length_m"],
-                        "Conducteur Humain (Zenodo)": human_metrics["path_length_m"],
+                        "Référence tracée à la main": human_metrics["path_length_m"],
                     },
                 ]
             )
@@ -907,32 +794,34 @@ def main() -> None:
     # SECTION BONUS : CALIBRATION EMPIRIQUE (UK ROAD SAFETY & ZENODO)
     # -----------------------------------------------------------------------
     with tab_calib:
-        st.subheader("Calibration de la fonction de récompense depuis des données réelles")
-        st.write(
-            "Le module `data_analysis/reward_calibration.py` permet de recalculer les pénalités "
-            "à partir de jeux de données CSV réels (**UK Road Safety DfT** et **Zenodo Parking Trajectories**)."
-        )
-
+        st.subheader("Réglages de la récompense issus des données réelles")
+        pen_path = Path(__file__).resolve().parent / "data" / "penalties.json"
+        pen = json.loads(pen_path.read_text(encoding="utf-8")) if pen_path.exists() else {}
         c1, c2 = st.columns(2)
-        uk_file = c1.file_uploader("CSV UK Road Safety (colonnes `manoeuvre`, `accident_severity`)", type=["csv"])
-        zen_file = c2.file_uploader("CSV Zenodo Trajectories (colonne `steer_rad`)", type=["csv"])
-
-        uk_df = pd.read_csv(uk_file) if uk_file is not None else None
-        zen_df = pd.read_csv(zen_file) if zen_file is not None else None
-
-        report_df = get_calibration_report(uk_safety_df=uk_df, zenodo_traj_df=zen_df)
-        st.dataframe(report_df, use_container_width=True, hide_index=True)
-
-        calibrated_vals = calibrate_penalties_from_data(uk_safety_df=uk_df, zenodo_traj_df=zen_df)
-        if st.button("Appliquer les pénalités calibrées à l'environnement"):
-            env.update_penalties(
-                penalty_reverse=calibrated_vals["PENALTY_REVERSE"],
-                penalty_steer_change=calibrated_vals["PENALTY_STEER_CHANGE"],
+        with c1:
+            st.markdown("**STATS19 (notebook 01)** : collision multipliée selon la manoeuvre")
+            st.dataframe(
+                pd.DataFrame([{"Manoeuvre": k, "Multiplicateur": v["multiplicateur"]} for k, v in pen.get("groups", {}).items()]),
+                use_container_width=True, hide_index=True,
             )
-            st.success(
-                f"Pénalités mises à jour : PENALTY_REVERSE={calibrated_vals['PENALTY_REVERSE']}, "
-                f"PENALTY_STEER_CHANGE={calibrated_vals['PENALTY_STEER_CHANGE']}"
+        with c2:
+            dlp = pen.get("dlp", {})
+            st.markdown("**Dragon Lake Parking (notebook 03)** : comparaison avec de vrais conducteurs")
+            st.dataframe(
+                pd.DataFrame([
+                    {"Paramètre": "Coup de volant", "Valeur": env.penalty_steer_change},
+                    {"Paramètre": "Marge de sécurité (30 cm)", "Valeur": env.penalty_safety_margin},
+                    {"Paramètre": "Vitesse près des voitures", "Valeur": env.penalty_speed_near},
+                    {"Paramètre": "Marche arrière", "Valeur": env.penalty_reverse},
+                ]),
+                use_container_width=True, hide_index=True,
             )
+            table = dlp.get("vitesse_max_humaine")
+            if table:
+                fig_v = go.Figure(go.Scatter(x=table["distance_m"], y=table["vitesse_ms"], mode="lines+markers"))
+                fig_v.update_layout(title="Vitesse max des conducteurs selon la distance (XGBoost)",
+                                    xaxis_title="distance à la voiture la plus proche (m)", yaxis_title="vitesse (m/s)", height=320)
+                st.plotly_chart(fig_v, use_container_width=True, key="vitesse_max_humaine")
 
 
 if __name__ == "__main__":

@@ -10,7 +10,9 @@ Cet environnement implémente :
 
 from __future__ import annotations
 
+import json
 import math
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import gymnasium as gym
@@ -24,6 +26,39 @@ from shapely.ops import unary_union
 from shapely.prepared import prep
 
 import config
+
+# ---------------------------------------------------------------------------
+# Chargement des multiplicateurs de pénalité de collision depuis STATS19
+# ---------------------------------------------------------------------------
+def _load_collision_multipliers() -> Dict[str, float]:
+    """Lit data/penalties.json et retourne {manœuvre: multiplicateur}.
+    Si le fichier est absent, retourne 1.0 pour toutes les manœuvres."""
+    _default = {"forward": 1.0, "turn": 1.0, "reverse": 1.0}
+    penalties_path = Path(__file__).resolve().parent.parent / "data" / "penalties.json"
+    try:
+        with open(penalties_path, encoding="utf-8") as f:
+            data = json.load(f)
+        return {
+            k: float(v["multiplicateur"])
+            for k, v in data.get("groups", {}).items()
+        }
+    except (FileNotFoundError, KeyError, ValueError):
+        return _default
+
+_COLLISION_MULTIPLIERS: Dict[str, float] = _load_collision_multipliers()
+
+
+def _load_dlp_calibration() -> Dict[str, Any]:
+    """Réglages calibrés sur Dragon Lake Parking (section "dlp" de data/penalties.json), vide si absents."""
+    penalties_path = Path(__file__).resolve().parent.parent / "data" / "penalties.json"
+    try:
+        with open(penalties_path, encoding="utf-8") as f:
+            return dict(json.load(f).get("dlp", {}))
+    except (FileNotFoundError, ValueError):
+        return {}
+
+
+_DLP: Dict[str, Any] = _load_dlp_calibration()
 
 
 def wrap_angle(angle: float) -> float:
@@ -84,10 +119,14 @@ class ContinuousParkingEnv(gym.Env):
         self,
         penalty_step: float = config.PENALTY_STEP,
         penalty_reverse: float = config.PENALTY_REVERSE,
-        penalty_steer_change: float = config.PENALTY_STEER_CHANGE,
+        penalty_steer_change: Optional[float] = None,
         reward_distance_factor: float = config.REWARD_DISTANCE_FACTOR,
         penalty_collision: float = config.PENALTY_COLLISION,
         reward_parked: float = config.REWARD_PARKED,
+        penalty_safety_margin: Optional[float] = None,
+        collision_multipliers: Optional[Dict[str, float]] = None,
+        p_depart_dos: float = 0.0,
+        penalty_speed_near: Optional[float] = None,
         max_steps: int = config.MAX_STEPS,
         render_mode: Optional[str] = None,
     ) -> None:
@@ -103,10 +142,32 @@ class ContinuousParkingEnv(gym.Env):
         # Paramètres de récompense (modifiables dynamiquement via l'UI)
         self.penalty_step = float(penalty_step)
         self.penalty_reverse = float(penalty_reverse)
-        self.penalty_steer_change = float(penalty_steer_change)
+        # Coup de volant : valeur calibrée sur Dragon Lake Parking si elle existe, sinon config.py
+        self.penalty_steer_change = float(
+            penalty_steer_change if penalty_steer_change is not None
+            else _DLP.get("PENALTY_STEER_CHANGE", config.PENALTY_STEER_CHANGE)
+        )
+        # Vitesse près des voitures garées : au-delà de la vitesse max des conducteurs (Dragon Lake Parking)
+        self.penalty_speed_near = float(
+            penalty_speed_near if penalty_speed_near is not None
+            else _DLP.get("PENALTY_VITESSE_PRES_OBSTACLE", 0.0)
+        )
+        table = _DLP.get("vitesse_max_humaine", {})
+        self.speed_limit_dist = np.asarray(table.get("distance_m", []), dtype=float)
+        self.speed_limit_v = np.asarray(table.get("vitesse_ms", []), dtype=float)
         self.reward_distance_factor = float(reward_distance_factor)
         self.penalty_collision = float(penalty_collision)
         self.reward_parked = float(reward_parked)
+        # Marge de sécurité et multiplicateurs de collision (issus de data/penalties.json par défaut)
+        self.penalty_safety_margin = float(
+            penalty_safety_margin if penalty_safety_margin is not None
+            else _DLP.get("PENALTY_SAFETY_MARGIN", config.PENALTY_SAFETY_MARGIN)
+        )
+        # Part des départs dos à la place, pour apprendre à se garer en marche arrière
+        self.p_depart_dos = float(p_depart_dos)
+        self.collision_multipliers = dict(
+            _COLLISION_MULTIPLIERS if collision_multipliers is None else collision_multipliers
+        )
 
         # Espaces Gymnasium
         self.action_space = spaces.Box(
@@ -173,6 +234,7 @@ class ContinuousParkingEnv(gym.Env):
         # Union préparée pour accélérer les tests d'intersection et le raycasting
         self.obstacles_list: List[Polygon] = self.walls + self.parked_cars
         self.obstacles_union = unary_union(self.obstacles_list)
+        self.parked_union = unary_union(self.parked_cars)
         self.prep_obstacles = prep(self.obstacles_union)
 
         # Boîte représentant la place cible libre
@@ -312,9 +374,15 @@ class ContinuousParkingEnv(gym.Env):
         return math.hypot(self.target_x - x, self.target_y - y)
 
     def _is_parked(self, x: float, y: float, theta: float, v: float) -> bool:
-        """Vérifie si le véhicule est centré, aligné (< 10°) et quasi à l'arrêt."""
+        """Vérifie si le véhicule est centré, aligné (< 10°) et quasi à l'arrêt.
+        Accepte nez vers le haut (TARGET_THETA) ou nez vers le bas (TARGET_THETA + pi)
+        pour autoriser le stationnement en marche arrière."""
         dist = self._distance_to_target(x, y)
-        angle_err = abs(wrap_angle(self.target_theta - theta))
+        # Erreur angulaire minimale entre les deux orientations valides
+        angle_err = min(
+            abs(wrap_angle(self.target_theta - theta)),
+            abs(wrap_angle(self.target_theta + math.pi - theta)),
+        )
         return (
             dist <= config.POS_TOLERANCE
             and angle_err <= config.ANGLE_TOLERANCE_RAD
@@ -337,6 +405,16 @@ class ContinuousParkingEnv(gym.Env):
         - progress = 1.0 : allée complète (gauche, centre, droite) avec orientations réalistes.
         """
         p = self.curriculum_progress
+        if self.p_depart_dos > 0 and self.np_random.random() < self.p_depart_dos:
+            # Curriculum : au début l'arrière est déjà engagé dans la place, puis on s'éloigne
+            x_span, t_span = 0.2 + 1.0 * p, 0.08 + 0.27 * p
+            y_bas, y_haut = 10.3 - 3.3 * p, 10.8 - 1.2 * p
+            for _ in range(50):
+                x = float(self.np_random.uniform(config.TARGET_X - x_span, config.TARGET_X + x_span))
+                y = float(self.np_random.uniform(y_bas, y_haut))
+                theta = wrap_angle(float(self.np_random.uniform(-math.pi / 2 - t_span, -math.pi / 2 + t_span)))
+                if not self._check_collision(create_oriented_car_polygon(x, y, theta)):
+                    return x, y, theta
         # Conserve 15 % de départs proches en fin de curriculum pour entretenir la précision d'arrêt
         use_near = bool(p < 0.15 or self.np_random.random() < (0.15 + 0.85 * (1.0 - p)))
 
@@ -453,7 +531,11 @@ class ContinuousParkingEnv(gym.Env):
             blend = float(np.clip((lateral_offset - 0.6) / 1.2, 0.0, 1.0))
 
         effective_dist = (1.0 - blend) * direct_dist + blend * via_staging_dist
-        angle_err = abs(wrap_angle(self.target_theta - theta))
+        # Erreur angulaire minimale entre les deux orientations valides
+        angle_err = min(
+            abs(wrap_angle(self.target_theta - theta)),
+            abs(wrap_angle(self.target_theta + math.pi - theta)),
+        )
         align_weight = 2.0 * math.exp(-direct_dist / 5.0)
         stop_weight = 1.5 * math.exp(-direct_dist / 1.0)
         return (
@@ -498,7 +580,7 @@ class ContinuousParkingEnv(gym.Env):
         curr_dist = self._distance_to_target(self.x, self.y)
 
         reward = self.penalty_step
-        reward += (curr_potential - prev_potential)
+        reward += config.GAMMA * curr_potential - prev_potential
 
         # Pénalité lisse d'immobilisme loin de la place + détection de blocage prolongé
         if curr_dist > config.POS_TOLERANCE and abs(self.v) < 0.25:
@@ -509,7 +591,7 @@ class ContinuousParkingEnv(gym.Env):
         if curr_dist > 2.0:
             reward -= 0.40 * max(0.0, 1.0 - abs(self.v))
 
-        # Pénalité accrue en marche arrière
+        # Pénalité de marche arrière (0.0 par défaut, justifié par STATS19)
         if self.v < -0.05:
             reward += self.penalty_reverse
             self.reverse_time += self.dt
@@ -518,9 +600,30 @@ class ContinuousParkingEnv(gym.Env):
         steer_change_norm = abs(self.steer_angle - prev_steer) / config.MAX_STEER_RAD
         reward += self.penalty_steer_change * steer_change_norm
 
+        # Vitesse près des voitures garées : pénalité au-delà de la vitesse max des conducteurs à cette distance
+        if self.penalty_speed_near != 0.0 and len(self.speed_limit_dist) and not collision:
+            d_voitures = float(car_poly.distance(self.parked_union))
+            if d_voitures <= self.speed_limit_dist[-1]:
+                v_max = float(np.interp(d_voitures, self.speed_limit_dist, self.speed_limit_v))
+                reward += self.penalty_speed_near * max(0.0, abs(self.v) - v_max)
+
+        # Marge de sécurité : pénalité si trop proche des obstacles (sans collision)
+        manoeuvre = "forward"
+        if self.v < -0.05:
+            manoeuvre = "reverse"
+        elif abs(math.degrees(self.steer_angle)) > 10.0:
+            manoeuvre = "turn"
+
+        if not collision and current_obs_dist < config.SAFETY_MARGIN:
+            safety_pen = self.penalty_safety_margin * (
+                1.0 - current_obs_dist / config.SAFETY_MARGIN
+            )
+            reward += safety_pen
+
         terminated = False
         if collision:
-            reward += self.penalty_collision
+            multiplier = self.collision_multipliers.get(manoeuvre, 1.0)
+            reward += self.penalty_collision * multiplier
             terminated = True
             self.status = "Collision"
         elif parked:
@@ -555,10 +658,10 @@ class ContinuousParkingEnv(gym.Env):
         obs = self.compute_observation_at(
             self.x, self.y, self.theta, self.v, cache_rays=True
         )
-        info = self._build_info(collision=collision, parked=parked)
+        info = self._build_info(collision=collision, parked=parked, manoeuvre=manoeuvre)
         return obs, float(reward), terminated, truncated, info
 
-    def _build_info(self, collision: bool, parked: bool) -> Dict[str, Any]:
+    def _build_info(self, collision: bool, parked: bool, manoeuvre: str = "forward") -> Dict[str, Any]:
         """Construit le dictionnaire d'informations télémétriques de l'étape."""
         return {
             "x": self.x,
@@ -574,6 +677,7 @@ class ContinuousParkingEnv(gym.Env):
             "collision": collision,
             "is_success": parked,
             "status": self.status,
+            "manoeuvre": manoeuvre,
         }
 
     def render(self) -> Optional[np.ndarray]:

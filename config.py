@@ -73,9 +73,24 @@ MAX_IDLE_STEPS = 20                   # Pas consécutifs à l'arrêt avant arrê
 # 5. Pénalités et récompenses (calibrables par l'analyse de données)
 # ---------------------------------------------------------------------------
 PENALTY_STEP = -0.05            # Coût temporel par pas de simulation (dt = 0.2s)
-PENALTY_REVERSE = -0.25         # Pénalité accrue en marche arrière (risque d'accident)
+# Les données STATS19 montrent qu'une collision en marche arrière (multiplicateur 0.91)
+# n'est pas plus grave qu'en marche avant. On ne veut pas pénaliser la marche arrière
+# et ainsi décourager le stationnement en marche arrière, qui est une manœuvre normale.
+PENALTY_REVERSE = 0.0           # Pas de pénalité de marche arrière (justifié par STATS19)
 PENALTY_STEER_CHANGE = -0.10    # Pénalité pour coup de volant brusque (fluidité)
 REWARD_DISTANCE_FACTOR = 1.5    # Récompense dense proportionnelle au rapprochement
-PENALTY_COLLISION = -100.0      # Pénalité en cas de collision géométrique
+PENALTY_COLLISION = -100.0      # Pénalité en cas de collision géométrique (modulée par manœuvre via penalties.json)
 PENALTY_IDLE = -40.0            # Pénalité si le véhicule reste immobilisé hors de la place
 REWARD_PARKED = +100.0          # Récompense terminale pour stationnement réussi
+
+# ---------------------------------------------------------------------------
+# 6. Marge de sécurité (pénalité de proximité aux obstacles)
+# ---------------------------------------------------------------------------
+SAFETY_MARGIN = 0.30            # Distance minimale aux obstacles avant pénalité (m)
+PENALTY_SAFETY_MARGIN = -0.5    # Coefficient de pénalité de marge de sécurité (par pas)
+PENALTY_VITESSE_PRES_OBSTACLE = -2.0  # Poids de la pénalité de vitesse près des voitures (par m/s au-dessus des conducteurs, notebook Dragon Lake)
+
+# ---------------------------------------------------------------------------
+# 7. Facteur de discount pour le reward shaping (formule de Ng et al.)
+# ---------------------------------------------------------------------------
+GAMMA = 0.99                    # Facteur de discount PPO et reward shaping
