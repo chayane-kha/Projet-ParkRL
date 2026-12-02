@@ -2,8 +2,6 @@ __pycache__/
 *.pyc
 .venv/
 .DS_Store
-.agents/
-.claude/
 
 # Données brutes trop lourdes (liens de téléchargement dans le README)
 data/stats19/
