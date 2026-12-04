@@ -12,3 +12,6 @@ data/dlp/_compresse/
 models/zero/
 models/zero_*/
 models/ppo_zero_B_copie_reference.zip
+
+# Cache des tests
+.pytest_cache/

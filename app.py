@@ -5,8 +5,9 @@ Lancement :
     streamlit run app.py
 
 Fonctionnalités principales :
-1. Barre latérale : réglage des pénalités, entraînement PPO en direct avec barre de
-   progression et courbe de convergence, chargement d'un modèle `.zip` pré-entraîné.
+1. Choix du modèle, de la place libre, de la position et de l'orientation de départ.
+   Réglage des récompenses et pénalités, et réentraînement d'un nouveau modèle en
+   arrière-plan (train_zero.py) avec suivi de la progression.
 2. Simulateur Visuel & Raycasting en Temps Réel : exécution pas à pas ou animée,
    affichage des rayons LiDAR colorés, métriques de conduite et carte de valeur
    Critique (Value Function Heatmap 15x15).
@@ -18,6 +19,10 @@ from __future__ import annotations
 
 import json
 import math
+import os
+import re
+import subprocess
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -37,7 +42,37 @@ from data_analysis.reward_calibration import (
     compute_trajectory_metrics,
     generate_human_reference_trajectory,
 )
-from env.parking_env import ContinuousParkingEnv, create_oriented_car_polygon
+from env.parking_env import SLOTS_X, ContinuousParkingEnv, create_oriented_car_polygon
+
+RACINE = Path(__file__).resolve().parent
+DOSSIER_MODELES = RACINE / "models"
+
+# Les 4 modèles qui retracent le projet (les noms de fichiers restent ceux utilisés par le notebook)
+MODELES_DU_PROJET = {
+    "ppo_parking_default_ORIGINAL.zip": "1. Modèle de départ (Chayane) : marche arrière pénalisée",
+    "ppo_zero_B.zip": "2. Réentraîné sans pénalité de marche arrière, avec marge de sécurité et départs dos",
+    "ppo_zero_dlp.zip": "3. + Pénalité de vitesse Dragon Lake, poids -0,5",
+    "ppo_zero_dlp_fort.zip": "4. Modèle final : pénalités Dragon Lake renforcées, poids -2",
+}
+MODELE_PAR_DEFAUT = DOSSIER_MODELES / "ppo_zero_dlp_fort.zip"
+OPTIONS_PARKING = {
+    "cible_aleatoire": "toutes les places",
+    "places_aleatoires": "places voisines vides au hasard",
+    "plots_aleatoires": "plots au hasard",
+    "departs_partout": "départs partout",
+}
+
+# Réglages de la récompense modifiables depuis l'interface (nom du paramètre, libellé)
+REGLAGES_RECOMPENSE = [
+    ("reward_parked", "Prime de stationnement réussi"),
+    ("penalty_collision", "Pénalité de collision"),
+    ("reward_distance_factor", "Points de rapprochement (par mètre)"),
+    ("penalty_step", "Pénalité de temps (par pas)"),
+    ("penalty_reverse", "Pénalité de marche arrière (par pas)"),
+    ("penalty_steer_change", "Pénalité de coup de volant"),
+    ("penalty_safety_margin", "Pénalité sous 30 cm d'une voiture"),
+    ("penalty_speed_near", "Pénalité de vitesse près des voitures (par m/s en trop)"),
+]
 
 
 st.set_page_config(
@@ -52,13 +87,19 @@ def _init_session_state() -> None:
     if "env" not in st.session_state:
         env = ContinuousParkingEnv()
         st.session_state.env = env
+        st.session_state.reglages = {cle: float(getattr(env, cle)) for cle, _ in REGLAGES_RECOMPENSE}
+        st.session_state.target_x = float(env.target_x)
+        st.session_state.depart = None  # None = départ aléatoire, sinon {"x", "y", "theta"}
+        st.session_state.options_parking = {cle: False for cle in OPTIONS_PARKING if cle != "cible_aleatoire"}
         agent = DeepParkingAgent(env)
         st.session_state.model_loaded_name = "Modèle non entraîné (initialisation aléatoire)"
 
-        if config.DEFAULT_MODEL_PATH.exists():
+        chemin = MODELE_PAR_DEFAUT if MODELE_PAR_DEFAUT.exists() else config.DEFAULT_MODEL_PATH
+        if chemin.exists():
             try:
-                agent.load(config.DEFAULT_MODEL_PATH)
-                st.session_state.model_loaded_name = config.DEFAULT_MODEL_PATH.name
+                agent.load(chemin)
+                st.session_state.model_loaded_name = _libelle_modele(chemin)
+                st.session_state.model_path = str(chemin)
             except Exception as exc:
                 st.warning(f"Impossible de charger le modèle par défaut : {exc}")
 
@@ -68,6 +109,86 @@ def _init_session_state() -> None:
         st.session_state.info = info
         st.session_state.done = False
         st.session_state.reward_history = []
+
+
+def _nouvel_essai() -> None:
+    """Relance un essai depuis le départ choisi (ou un départ aléatoire)."""
+    env: ContinuousParkingEnv = st.session_state.env
+    obs, info = env.reset(options=st.session_state.depart)
+    d = st.session_state.depart
+    if d is not None and not _depart_valide(env, d["x"], d["y"], d["theta"]):
+        # Le parking tiré au hasard bloque ce départ : on en prend un autre
+        obs, info = env.reset()
+    st.session_state.obs = obs
+    st.session_state.info = info
+    st.session_state.done = False
+
+
+def _reconstruire_env() -> None:
+    """Recrée l'environnement avec les réglages et la place libre choisis dans l'interface."""
+    st.session_state.env = ContinuousParkingEnv(
+        target_x=st.session_state.target_x, **st.session_state.reglages,
+        **st.session_state.options_parking,
+    )
+    _nouvel_essai()
+
+
+def _reglages_entrainement(chemin: Path) -> Dict[str, Any]:
+    """Réglages d'un modèle entraîné depuis l'interface (fichier écrit au lancement)."""
+    nom = chemin.stem.replace("ppo_zero_", "", 1)
+    fichier = DOSSIER_MODELES / f"zero_{nom}" / "reglages.json"
+    if chemin.name.startswith("ppo_zero_") and fichier.exists():
+        try:
+            return json.loads(fichier.read_text(encoding="utf-8"))
+        except Exception:
+            return {}
+    return {}
+
+
+def _libelle_modele(chemin: Path) -> str:
+    chemin = Path(chemin)
+    if chemin.name in MODELES_DU_PROJET:
+        return MODELES_DU_PROJET[chemin.name]
+    reglages = _reglages_entrainement(chemin)
+    if reglages:
+        options = [txt for cle, txt in OPTIONS_PARKING.items() if reglages.get(cle)]
+        nom = chemin.stem.replace("ppo_zero_", "", 1)
+        return f"Entraîné depuis l'interface : {nom}" + (f" ({', '.join(options)})" if options else "")
+    return f"Ancien essai : {chemin.name}"
+
+
+def _liste_modeles(tout: bool = False) -> List[Path]:
+    """Les 4 modèles du projet, ceux entraînés depuis l'interface, et sur demande les anciens essais."""
+    projet = [DOSSIER_MODELES / n for n in MODELES_DU_PROJET if (DOSSIER_MODELES / n).exists()]
+    autres = sorted(p for p in DOSSIER_MODELES.glob("*.zip") if p.name not in MODELES_DU_PROJET)
+    interface = [p for p in autres if _reglages_entrainement(p)]
+    anciens = [p for p in autres if p not in interface]
+    return projet + interface + (anciens if tout else [])
+
+
+def _plage_valide(env: ContinuousParkingEnv, axe: str, x: float, y: float, theta: float):
+    """Intervalle continu de positions sans collision le long d'un axe, autour de la valeur actuelle."""
+    bornes = (1.0, env.width - 1.0) if axe == "x" else (1.0, 10.5)
+    valeurs = np.round(np.arange(bornes[0], bornes[1] + 1e-9, 0.1), 1)
+    libres = [v for v in valeurs
+              if _depart_valide(env, v if axe == "x" else x, v if axe == "y" else y, theta)]
+    if not libres:
+        return None
+    morceaux, courant = [], [libres[0]]
+    for v in libres[1:]:
+        if v - courant[-1] <= 0.11:
+            courant.append(v)
+        else:
+            morceaux.append(courant)
+            courant = [v]
+    morceaux.append(courant)
+    actuel = x if axe == "x" else y
+    meilleur = min(morceaux, key=lambda m: 0 if m[0] <= actuel <= m[-1] else min(abs(actuel - m[0]), abs(actuel - m[-1])))
+    return float(meilleur[0]), float(meilleur[-1])
+
+
+def _depart_valide(env: ContinuousParkingEnv, x: float, y: float, theta: float) -> bool:
+    return not env._check_collision(create_oriented_car_polygon(x, y, theta))
 
 
 def _draw_parking_figure(env: ContinuousParkingEnv) -> plt.Figure:
@@ -102,7 +223,7 @@ def _draw_parking_figure(env: ContinuousParkingEnv) -> plt.Figure:
     )
 
     # Voitures déjà garées
-    for pcar in env.parked_cars:
+    for pcar in env.parked_cars + env.plots:
         px, py = pcar.exterior.xy
         ax.fill(px, py, color="#5c6bc0", alpha=0.9, zorder=3)
         ax.plot(px, py, color="#c5cae9", linewidth=1.2, zorder=3)
@@ -183,7 +304,7 @@ def _build_value_heatmap(agent: DeepParkingAgent, env: ContinuousParkingEnv) -> 
     )
 
     # Contour des voitures garées et de la place cible
-    for cx in config.PARKED_CARS_X:
+    for cx in [car.centroid.x for car in env.parked_cars]:
         fig.add_shape(
             type="rect",
             x0=cx - config.CAR_WIDTH / 2,
@@ -196,13 +317,17 @@ def _build_value_heatmap(agent: DeepParkingAgent, env: ContinuousParkingEnv) -> 
 
     fig.add_shape(
         type="rect",
-        x0=config.TARGET_X - config.SLOT_WIDTH / 2,
+        x0=env.target_x - config.SLOT_WIDTH / 2,
         y0=config.TARGET_Y - config.SLOT_LENGTH / 2,
-        x1=config.TARGET_X + config.SLOT_WIDTH / 2,
+        x1=env.target_x + config.SLOT_WIDTH / 2,
         y1=config.TARGET_Y + config.SLOT_LENGTH / 2,
         line=dict(color="#2ecc71", width=2.5),
         fillcolor="rgba(46, 204, 113, 0.15)",
     )
+
+    for px, py in env.plots_xy:
+        fig.add_shape(type="rect", x0=px - 0.3, y0=py - 0.3, x1=px + 0.3, y1=py + 0.3,
+                      line=dict(color="white", width=1.5), fillcolor="rgba(255, 255, 255, 0.35)")
 
     # Position actuelle du véhicule
     fig.add_trace(
@@ -272,12 +397,8 @@ def _run_ppo_rollout(
 ) -> Tuple[List[Dict[str, float]], str]:
     """Exécute un épisode complet de l'agent PPO depuis une position de départ donnée."""
     sim_env = ContinuousParkingEnv(
-        penalty_step=env.penalty_step,
-        penalty_reverse=env.penalty_reverse,
-        penalty_steer_change=env.penalty_steer_change,
-        reward_distance_factor=env.reward_distance_factor,
-        penalty_collision=env.penalty_collision,
-        reward_parked=env.reward_parked,
+        target_x=env.target_x,
+        **{cle: getattr(env, cle) for cle, _ in REGLAGES_RECOMPENSE},
     )
     obs, _ = sim_env.reset(options=start_pose)
     done = False
@@ -297,7 +418,7 @@ def _build_comparison_plot(
     fig = go.Figure()
 
     # Voitures garées et place cible
-    for idx, cx in enumerate(config.PARKED_CARS_X):
+    for idx, cx in enumerate([car.centroid.x for car in env.parked_cars]):
         fig.add_shape(
             type="rect",
             x0=cx - config.CAR_WIDTH / 2,
@@ -310,9 +431,9 @@ def _build_comparison_plot(
 
     fig.add_shape(
         type="rect",
-        x0=config.TARGET_X - config.SLOT_WIDTH / 2,
+        x0=env.target_x - config.SLOT_WIDTH / 2,
         y0=config.TARGET_Y - config.SLOT_LENGTH / 2,
-        x1=config.TARGET_X + config.SLOT_WIDTH / 2,
+        x1=env.target_x + config.SLOT_WIDTH / 2,
         y1=config.TARGET_Y + config.SLOT_LENGTH / 2,
         line=dict(color="#2ecc71", width=2.5),
         fillcolor="rgba(46, 204, 113, 0.20)",
@@ -385,15 +506,15 @@ def _render_canvas_animation(
         "carWidth": config.CAR_WIDTH,
         "rayMax": config.RAY_MAX_DIST,
         "target": {
-            "x": config.TARGET_X,
+            "x": env.target_x,
             "y": config.TARGET_Y,
             "w": config.SLOT_WIDTH,
             "h": config.SLOT_LENGTH,
         },
         "parkedCars": [
             {"x": cx, "y": config.PARKING_ROW_Y, "w": config.CAR_WIDTH, "h": config.CAR_LENGTH}
-            for cx in config.PARKED_CARS_X
-        ],
+            for cx in [car.centroid.x for car in env.parked_cars]
+        ] + [{"x": px, "y": py, "w": 0.6, "h": 0.6} for px, py in env.plots_xy],
         "frames": frames,
         "stepDurationMs": step_duration_ms,
     }
@@ -575,9 +696,171 @@ def _render_canvas_animation(
     components.html(html_code, height=600)
 
 
+def _onglet_reentrainement() -> None:
+    st.subheader("Primes et pénalités")
+    st.caption(
+        "Ces valeurs changent le score affiché pendant la simulation, mais pas la conduite du modèle déjà "
+        "entraîné : pour qu'elles changent son comportement, il faut réentraîner un modèle avec ces valeurs."
+    )
+    defaut = ContinuousParkingEnv()
+    nouvelles = {}
+    cols = st.columns(4)
+    for i, (cle, libelle) in enumerate(REGLAGES_RECOMPENSE):
+        nouvelles[cle] = cols[i % 4].number_input(
+            libelle, value=float(st.session_state.reglages[cle]), step=0.05, format="%.2f",
+            help=f"Valeur par défaut : {getattr(defaut, cle)}", key=f"reglage_{cle}",
+        )
+    c1, c2 = st.columns(2)
+    if c1.button("✅ Appliquer à la simulation", use_container_width=True):
+        st.session_state.reglages = nouvelles
+        _reconstruire_env()
+        st.success("Réglages appliqués.")
+    if c2.button("↩️ Revenir aux valeurs par défaut", use_container_width=True):
+        st.session_state.reglages = {cle: float(getattr(defaut, cle)) for cle, _ in REGLAGES_RECOMPENSE}
+        for cle, _ in REGLAGES_RECOMPENSE:
+            st.session_state.pop(f"reglage_{cle}", None)
+        _reconstruire_env()
+        st.rerun()
+
+    st.divider()
+    st.subheader("Réentraîner un modèle")
+    st.caption(
+        "Lance train_zero.py en arrière-plan avec les primes et pénalités ci-dessus. L'entraînement utilise "
+        "plusieurs cœurs du processeur : 3 millions de pas prennent environ 20 minutes sur 12 cœurs."
+    )
+    c1, c2, c3 = st.columns(3)
+    pas = c1.select_slider("Nombre de pas", [200_000, 500_000, 1_000_000, 2_000_000, 3_000_000, 6_000_000, 10_000_000], value=3_000_000,
+                           format_func=lambda n: f"{n:,}".replace(",", " "))
+    nom = c2.text_input("Nom du modèle", value="essai").strip().replace(" ", "_")
+    p_dos = c3.slider("Part des départs dos à la place", 0.0, 0.5, 0.25, 0.05)
+    st.markdown("**Varier le parking à chaque essai**, pour qu'il apprenne à se débrouiller partout et pas seulement sur un parking :")
+    o1, o2, o3, o4 = st.columns(4)
+    options_train = {
+        "cible_aleatoire": o1.checkbox("Toutes les places", help="La place libre visée change à chaque essai."),
+        "places_aleatoires": o2.checkbox("Places voisines vides", help="Chaque place voisine est occupée 7 fois sur 10."),
+        "plots_aleatoires": o3.checkbox("Plots dans l'allée", help="0 à 2 plots de 60 cm posés au hasard."),
+        "departs_partout": o4.checkbox("Départs partout", help="La moitié des départs n'importe où, dans n'importe quel sens."),
+    }
+    if any(options_train.values()):
+        st.caption("Avec plus de variété, il faut plus de pas pour apprendre : compte plutôt 6 à 10 millions.")
+    sortie = DOSSIER_MODELES / f"ppo_zero_{nom}.zip"
+    dossier = DOSSIER_MODELES / f"zero_{nom}"
+    if sortie.exists():
+        st.warning(f"{sortie.name} existe déjà et sera remplacé.")
+
+    if st.button("🚀 Lancer l'entraînement", type="primary", disabled=not nom):
+        dossier.mkdir(parents=True, exist_ok=True)
+        reglages = dict(nouvelles, p_depart_dos=p_dos, **options_train)
+        fichier = dossier / "reglages.json"
+        fichier.write_text(json.dumps(reglages, indent=2), encoding="utf-8")
+        journal = open(dossier / "journal.txt", "w", encoding="utf-8")
+        subprocess.Popen(
+            [sys.executable, "train_zero.py", str(pas), nom, str(fichier)],
+            cwd=str(RACINE), stdout=journal, stderr=subprocess.STDOUT,
+            env=dict(os.environ, PYTHONIOENCODING="utf-8"),
+        )
+        st.session_state.entrainement_en_cours = nom
+        st.success(f"Entraînement lancé : {sortie.name}")
+
+    suivi = st.session_state.get("entrainement_en_cours") or _entrainement_recent()
+    if suivi:
+        st.session_state.entrainement_en_cours = suivi
+        _suivi_entrainement(suivi)
+
+
+def _entrainement_recent():
+    """Retrouve un entraînement en cours (utile si la page a été rechargée)."""
+    recents = []
+    for f in DOSSIER_MODELES.glob("zero_*/progression.json"):
+        try:
+            prog = json.loads(f.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not prog.get("termine") and time.time() - f.stat().st_mtime < 600:
+            recents.append((f.stat().st_mtime, f.parent.name.replace("zero_", "", 1)))
+    return max(recents)[1] if recents else None
+
+
+def _lire_journal(chemin: Path) -> str:
+    brut = chemin.read_bytes()
+    try:
+        return brut.decode("utf-8")
+    except UnicodeDecodeError:
+        return brut.decode("cp1252", errors="replace")
+
+
+def _courbe_journal(texte: str) -> pd.DataFrame:
+    """Récupère l'avancement écrit toutes les 50 000 étapes par train_zero.py."""
+    lignes = re.findall(
+        r"([\d,]+) pas \| curriculum ([\d.]+) \| r.ussite (\d+)% \| r.compense\s+(-?[\d.]+)", texte
+    )
+    return pd.DataFrame(
+        [(int(p.replace(",", "")) / 1e6, float(c) * 100, int(r), float(rec)) for p, c, r, rec in lignes],
+        columns=["pas_millions", "curriculum", "reussite", "recompense"],
+    )
+
+
+@st.fragment(run_every=5)
+def _suivi_entrainement(suivi: str) -> None:
+    """Bloc qui se rafraîchit tout seul toutes les 5 secondes pendant l'entraînement."""
+    dossier = DOSSIER_MODELES / f"zero_{suivi}"
+    fichier_prog = dossier / "progression.json"
+    journal = dossier / "journal.txt"
+    st.markdown(f"**Suivi de l'entraînement `{suivi}`** (mis à jour toutes les 5 secondes)")
+    if not fichier_prog.exists():
+        st.info("Démarrage de l'entraînement : lancement des parkings en parallèle...")
+        return
+    prog = json.loads(fichier_prog.read_text(encoding="utf-8"))
+    st.progress(min(1.0, prog["pas"] / max(prog["total"], 1)))
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("Pas", f"{prog['pas']:,}".replace(",", " ") + " / " + f"{prog['total']:,}".replace(",", " "))
+    m2.metric("Réussite récente", f"{prog['reussite']:.0%}")
+    m3.metric("Curriculum", f"{prog['curriculum']:.0%}")
+    m4.metric("Temps restant", "terminé" if prog["termine"] else f"~{prog['reste_min']:.0f} min")
+
+    inactif = time.time() - fichier_prog.stat().st_mtime
+    if not prog["termine"]:
+        if prog["pas"] == 0:
+            st.info("Entraînement lancé : les premiers chiffres arrivent après 50 000 pas, soit environ 30 secondes.")
+        elif inactif > 180:
+            st.warning(f"Aucune nouvelle donnée depuis {inactif / 60:.0f} min : l'entraînement s'est peut-être arrêté (voir le journal).")
+
+    texte = _lire_journal(journal) if journal.exists() else ""
+    courbe = _courbe_journal(texte)
+    if len(courbe) >= 1:
+        c1, c2 = st.columns(2)
+        fig1 = go.Figure()
+        fig1.add_trace(go.Scatter(x=courbe.pas_millions, y=courbe.reussite, mode="lines+markers", name="Réussite (%)"))
+        fig1.add_trace(go.Scatter(x=courbe.pas_millions, y=courbe.curriculum, mode="lines",
+                                  name="Difficulté du curriculum (%)", line=dict(dash="dot")))
+        fig1.update_layout(title="Réussite pendant l'entraînement", xaxis_title="pas (millions)",
+                           yaxis=dict(range=[0, 105], title="%"), height=340,
+                           xaxis=dict(range=[0, prog["total"] / 1e6]),
+                           legend=dict(orientation="h", y=-0.25), margin=dict(t=40, b=10))
+        c1.plotly_chart(fig1, use_container_width=True, key="courbe_reussite")
+        fig2 = go.Figure(go.Scatter(x=courbe.pas_millions, y=courbe.recompense, mode="lines+markers",
+                                    name="Récompense moyenne"))
+        fig2.update_layout(title="Récompense moyenne par essai", xaxis_title="pas (millions)",
+                           xaxis=dict(range=[0, prog["total"] / 1e6]), height=340, margin=dict(t=40, b=10))
+        c2.plotly_chart(fig2, use_container_width=True, key="courbe_recompense")
+        st.caption("La réussite baisse souvent pendant le curriculum, car les départs deviennent plus difficiles, "
+                   "puis remonte une fois la difficulté au maximum.")
+
+    if prog["termine"]:
+        if st.button("📥 Charger ce modèle dans le simulateur"):
+            chemin = DOSSIER_MODELES / f"ppo_zero_{suivi}.zip"
+            st.session_state.agent.load(chemin)
+            st.session_state.model_path = str(chemin)
+            st.session_state.model_loaded_name = _libelle_modele(chemin)
+            st.session_state.entrainement_en_cours = None
+            _nouvel_essai()
+            st.rerun()
+    if texte:
+        with st.expander("Journal"):
+            st.code(texte[-3000:])
+
 def main() -> None:
     _init_session_state()
-    env: ContinuousParkingEnv = st.session_state.env
     agent: DeepParkingAgent = st.session_state.agent
 
     st.title("🚗 ParkRL — Stationnement Automatique par Deep Reinforcement Learning")
@@ -589,11 +872,12 @@ def main() -> None:
     # -----------------------------------------------------------------------
     # ONGLETS PRINCIPAUX
     # -----------------------------------------------------------------------
-    tab_sim, tab_cmp, tab_calib = st.tabs(
+    tab_sim, tab_cmp, tab_calib, tab_train = st.tabs(
         [
             "🎯 Simulateur Visuel & Raycasting",
             "📊 Comparaison IA vs trajectoire de référence",
             "📈 Réglages issus des données (STATS19 & Dragon Lake)",
+            "⚙️ Récompenses et réentraînement",
         ]
     )
 
@@ -601,6 +885,102 @@ def main() -> None:
     # SECTION 2 : SIMULATEUR VISUEL & RAYCASTING EN TEMPS RÉEL
     # -----------------------------------------------------------------------
     with tab_sim:
+        with st.expander("🎛️ Modèle, parking et position de départ", expanded=True):
+            c_mod, c_place = st.columns(2)
+            with c_mod:
+                tout = st.checkbox("Afficher aussi les anciens essais", value=False)
+                modeles = _liste_modeles(tout)
+                noms = [m.name for m in modeles]
+                actuel = Path(st.session_state.get("model_path", "")).name
+                if actuel and actuel not in noms and (DOSSIER_MODELES / actuel).exists():
+                    noms.append(actuel)
+                choix = st.selectbox(
+                    "Modèle utilisé", noms,
+                    index=noms.index(actuel) if actuel in noms else 0,
+                    format_func=lambda n: _libelle_modele(DOSSIER_MODELES / n),
+                )
+                if choix and choix != actuel:
+                    try:
+                        agent.load(DOSSIER_MODELES / choix)
+                        st.session_state.model_path = str(DOSSIER_MODELES / choix)
+                        st.session_state.model_loaded_name = _libelle_modele(DOSSIER_MODELES / choix)
+                        _nouvel_essai()
+                        st.rerun()
+                    except Exception as exc:
+                        st.error(f"Impossible de charger {choix} : {exc}")
+            with c_place:
+                libelles = [f"Place {i + 1} (x = {x:.1f} m)" + (" : place d'entraînement" if abs(x - config.TARGET_X) < 0.1 else "")
+                            for i, x in enumerate(SLOTS_X)]
+                i_place = min(range(len(SLOTS_X)), key=lambda i: abs(SLOTS_X[i] - st.session_state.target_x))
+                place = st.selectbox("Place libre visée", libelles, index=i_place)
+                c_o1, c_o2 = st.columns(2)
+                places_vides = c_o1.checkbox("Places voisines vides au hasard",
+                                             value=st.session_state.options_parking["places_aleatoires"])
+                plots = c_o2.checkbox("Plots au hasard dans l'allée",
+                                      value=st.session_state.options_parking["plots_aleatoires"])
+                nouvelle_cible = SLOTS_X[libelles.index(place)]
+                nouvelles_options = {"places_aleatoires": places_vides, "plots_aleatoires": plots,
+                                     "departs_partout": False}
+                if (abs(nouvelle_cible - st.session_state.target_x) > 1e-6
+                        or nouvelles_options != st.session_state.options_parking):
+                    st.session_state.target_x = nouvelle_cible
+                    st.session_state.options_parking = nouvelles_options
+                    _reconstruire_env()
+                    st.rerun()
+
+            mode = st.radio("Départ", ["Aléatoire", "Choisi"], horizontal=True,
+                            index=0 if st.session_state.depart is None else 1)
+            env_dep: ContinuousParkingEnv = st.session_state.env
+            if mode == "Choisi":
+                d = st.session_state.depart or {"x": float(env_dep.x), "y": float(env_dep.y), "theta": float(env_dep.theta)}
+                c_t, c_x, c_y = st.columns(3)
+                t_deg = c_t.slider("Orientation (°) : 90 = nez vers la rangée, -90 = dos", -180, 180,
+                                   int(round(math.degrees(d["theta"]) / 5) * 5), 5, key="dep_t")
+                th = math.radians(t_deg)
+                x_cur, y_cur = float(d["x"]), float(d["y"])
+                plage_x = _plage_valide(env_dep, "x", x_cur, y_cur, th)
+                if plage_x is None:
+                    # Aucune place libre sur cette ligne : on cherche la ligne libre la plus proche
+                    for dy in np.arange(0.1, 10.0, 0.1):
+                        for y_test in (y_cur - dy, y_cur + dy):
+                            if 1.0 <= y_test <= 10.5 and _plage_valide(env_dep, "x", x_cur, y_test, th):
+                                y_cur = round(float(y_test), 1)
+                                break
+                        else:
+                            continue
+                        break
+                    plage_x = _plage_valide(env_dep, "x", x_cur, y_cur, th)
+                if plage_x is None:
+                    st.warning("Aucune position libre avec cette orientation.")
+                else:
+                    x_cur = round(min(max(x_cur, plage_x[0]), plage_x[1]), 1)
+                    if plage_x[1] - plage_x[0] >= 0.1:
+                        x_cur = c_x.slider(f"x de départ (m), libre de {plage_x[0]:.1f} à {plage_x[1]:.1f}",
+                                           plage_x[0], plage_x[1], x_cur, 0.1, key=f"dep_x_{plage_x}")
+                    else:
+                        c_x.markdown(f"x bloqué à {x_cur:.1f} m")
+                    plage_y = _plage_valide(env_dep, "y", x_cur, y_cur, th)
+                    y_cur = round(min(max(y_cur, plage_y[0]), plage_y[1]), 1)
+                    if plage_y[1] - plage_y[0] >= 0.1:
+                        y_cur = c_y.slider(f"y de départ (m), libre de {plage_y[0]:.1f} à {plage_y[1]:.1f}",
+                                           plage_y[0], plage_y[1], y_cur, 0.1, key=f"dep_y_{plage_y}")
+                    else:
+                        c_y.markdown(f"y bloqué à {y_cur:.1f} m")
+                    nouveau = {"x": float(x_cur), "y": float(y_cur), "theta": th}
+                    if nouveau != st.session_state.depart and _depart_valide(env_dep, x_cur, y_cur, th):
+                        st.session_state.depart = nouveau
+                        _nouvel_essai()
+            elif st.session_state.depart is not None:
+                st.session_state.depart = None
+                _nouvel_essai()
+            st.caption(
+                "Les curseurs ne proposent que des positions sans collision. Les modèles 1 à 4 ont été entraînés "
+                "sur la place du milieu, toujours avec les mêmes voitures : les autres réglages servent à tester "
+                "s'ils généralisent, ou à entraîner un nouveau modèle dans l'onglet ⚙️."
+            )
+
+        env: ContinuousParkingEnv = st.session_state.env
+        st.caption(f"Modèle chargé : `{st.session_state.model_loaded_name}`")
         col_btn1, col_btn2, col_btn3, col_speed = st.columns([1.2, 1.2, 1.8, 1.4])
         with col_btn1:
             btn_reset = st.button("🔄 Nouvel essai (Reset)", use_container_width=True)
@@ -616,10 +996,7 @@ def main() -> None:
             anim_delay = st.slider("Délai animation (s)", 0.02, 0.20, 0.10, 0.01)
 
         if btn_reset:
-            obs, info = env.reset()
-            st.session_state.obs = obs
-            st.session_state.info = info
-            st.session_state.done = False
+            _nouvel_essai()
 
         if btn_step and not st.session_state.done:
             action = agent.predict(st.session_state.obs, deterministic=False)
@@ -651,10 +1028,7 @@ def main() -> None:
 
         if btn_play:
             if st.session_state.done:
-                obs, info = env.reset()
-                st.session_state.obs = obs
-                st.session_state.info = info
-                st.session_state.done = False
+                _nouvel_essai()
 
             frames: List[Dict[str, Any]] = [
                 {
@@ -720,6 +1094,8 @@ def main() -> None:
     # SECTION 3 : COMPARAISON TRAJECTOIRES IA vs CONDUCTEURS RÉELS (ZENODO)
     # -----------------------------------------------------------------------
     with tab_cmp:
+        # Les trajectoires de référence sont tracées pour la place du milieu
+        env = ContinuousParkingEnv(**st.session_state.reglages)
         st.subheader("Comparaison des trajectoires (x, y) : agent PPO vs trajectoire de référence tracée à la main")
         scenario = st.selectbox(
             "Trajectoire de référence (tracée à la main, pas des données réelles) :",
@@ -794,6 +1170,7 @@ def main() -> None:
     # SECTION BONUS : CALIBRATION EMPIRIQUE (UK ROAD SAFETY & ZENODO)
     # -----------------------------------------------------------------------
     with tab_calib:
+        env = st.session_state.env
         st.subheader("Réglages de la récompense issus des données réelles")
         pen_path = Path(__file__).resolve().parent / "data" / "penalties.json"
         pen = json.loads(pen_path.read_text(encoding="utf-8")) if pen_path.exists() else {}
@@ -822,6 +1199,13 @@ def main() -> None:
                 fig_v.update_layout(title="Vitesse max des conducteurs selon la distance (XGBoost)",
                                     xaxis_title="distance à la voiture la plus proche (m)", yaxis_title="vitesse (m/s)", height=320)
                 st.plotly_chart(fig_v, use_container_width=True, key="vitesse_max_humaine")
+
+
+    # -----------------------------------------------------------------------
+    # RÉCOMPENSES ET RÉENTRAÎNEMENT
+    # -----------------------------------------------------------------------
+    with tab_train:
+        _onglet_reentrainement()
 
 
 if __name__ == "__main__":

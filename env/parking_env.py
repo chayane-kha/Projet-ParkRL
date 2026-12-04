@@ -98,6 +98,10 @@ def create_oriented_car_polygon(
     return Polygon(world_corners)
 
 
+# Abscisses des 5 places de la rangée du haut : la place libre est l'une d'elles
+SLOTS_X: List[float] = sorted(config.PARKED_CARS_X + [config.TARGET_X])
+
+
 class ContinuousParkingEnv(gym.Env):
     """
     Environnement Gymnasium continu simulant le stationnement en bataille d'un véhicule.
@@ -127,6 +131,11 @@ class ContinuousParkingEnv(gym.Env):
         collision_multipliers: Optional[Dict[str, float]] = None,
         p_depart_dos: float = 0.0,
         penalty_speed_near: Optional[float] = None,
+        target_x: Optional[float] = None,
+        cible_aleatoire: bool = False,
+        places_aleatoires: bool = False,
+        plots_aleatoires: bool = False,
+        departs_partout: bool = False,
         max_steps: int = config.MAX_STEPS,
         render_mode: Optional[str] = None,
     ) -> None:
@@ -177,6 +186,17 @@ class ContinuousParkingEnv(gym.Env):
             low=-1.0, high=1.0, shape=(config.NUM_RAYS + 4,), dtype=np.float32
         )
 
+        # Place libre choisie parmi les places de la rangée (par défaut celle du milieu)
+        self.target_x = float(config.TARGET_X if target_x is None else target_x)
+        # Si vrai, la place libre change à chaque essai (entraînement sur toute la rangée)
+        self.cible_aleatoire = bool(cible_aleatoire)
+        # Variations du parking à chaque essai, pour que le modèle apprenne à se débrouiller partout
+        self.places_aleatoires = bool(places_aleatoires)   # certaines places voisines sont vides
+        self.plots_aleatoires = bool(plots_aleatoires)     # 0 à 2 plots posés dans l'allée
+        self.departs_partout = bool(departs_partout)       # départs n'importe où, n'importe quel sens
+        self.places_occupees: List[float] = [x for x in SLOTS_X if abs(x - self.target_x) > 0.1]
+        self.plots_xy: List[Tuple[float, float]] = []
+
         # Géométrie statique du parking (murs + voitures garées + place cible)
         self._build_parking_geometry()
 
@@ -186,7 +206,7 @@ class ContinuousParkingEnv(gym.Env):
         )
 
         # État interne du véhicule : (x, y, theta, v, steer_angle)
-        self.x = 8.0
+        self.x = self.target_x
         self.y = 6.0
         self.theta = 0.0
         self.v = 0.0
@@ -228,17 +248,19 @@ class ContinuousParkingEnv(gym.Env):
                 length=config.CAR_LENGTH,
                 width=config.CAR_WIDTH,
             )
-            for cx in config.PARKED_CARS_X
+            for cx in self.places_occupees
+            if abs(cx - self.target_x) > 0.1
         ]
+        # Plots carrés de 60 cm posés dans l'allée
+        self.plots: List[Polygon] = [box(px - 0.3, py - 0.3, px + 0.3, py + 0.3) for px, py in self.plots_xy]
 
         # Union préparée pour accélérer les tests d'intersection et le raycasting
-        self.obstacles_list: List[Polygon] = self.walls + self.parked_cars
+        self.obstacles_list: List[Polygon] = self.walls + self.parked_cars + self.plots
         self.obstacles_union = unary_union(self.obstacles_list)
-        self.parked_union = unary_union(self.parked_cars)
+        self.parked_union = unary_union(self.parked_cars + self.plots) if (self.parked_cars or self.plots) else box(-99, -99, -98, -98)
         self.prep_obstacles = prep(self.obstacles_union)
 
         # Boîte représentant la place cible libre
-        self.target_x = config.TARGET_X
         self.target_y = config.TARGET_Y
         self.target_theta = config.TARGET_THETA
         self.target_box: Polygon = box(
@@ -405,12 +427,20 @@ class ContinuousParkingEnv(gym.Env):
         - progress = 1.0 : allée complète (gauche, centre, droite) avec orientations réalistes.
         """
         p = self.curriculum_progress
+        if self.departs_partout and self.np_random.random() < 0.5 * p:
+            # N'importe où dans l'allée, dans n'importe quel sens
+            for _ in range(50):
+                x = float(self.np_random.uniform(1.8, self.width - 1.8))
+                y = float(self.np_random.uniform(2.0, 9.5))
+                theta = wrap_angle(float(self.np_random.uniform(-math.pi, math.pi)))
+                if not self._check_collision(create_oriented_car_polygon(x, y, theta)):
+                    return x, y, theta
         if self.p_depart_dos > 0 and self.np_random.random() < self.p_depart_dos:
             # Curriculum : au début l'arrière est déjà engagé dans la place, puis on s'éloigne
             x_span, t_span = 0.2 + 1.0 * p, 0.08 + 0.27 * p
             y_bas, y_haut = 10.3 - 3.3 * p, 10.8 - 1.2 * p
             for _ in range(50):
-                x = float(self.np_random.uniform(config.TARGET_X - x_span, config.TARGET_X + x_span))
+                x = float(self.np_random.uniform(self.target_x - x_span, self.target_x + x_span))
                 y = float(self.np_random.uniform(y_bas, y_haut))
                 theta = wrap_angle(float(self.np_random.uniform(-math.pi / 2 - t_span, -math.pi / 2 + t_span)))
                 if not self._check_collision(create_oriented_car_polygon(x, y, theta)):
@@ -421,7 +451,7 @@ class ContinuousParkingEnv(gym.Env):
         for _ in range(50):
             if use_near:
                 y = float(self.np_random.uniform(9.8, 12.2))
-                x = float(self.np_random.uniform(7.4, 8.6))
+                x = float(self.np_random.uniform(self.target_x - 0.6, self.target_x + 0.6))
                 theta = wrap_angle(
                     float(
                         self.np_random.uniform(
@@ -436,8 +466,8 @@ class ContinuousParkingEnv(gym.Env):
                 x_span = 0.8 + 3.2 * p
                 x = float(
                     self.np_random.uniform(
-                        max(config.SPAWN_X_RANGE[0], config.TARGET_X - x_span),
-                        min(config.SPAWN_X_RANGE[1], config.TARGET_X + x_span),
+                        max(min(config.SPAWN_X_RANGE[0], self.target_x - 0.8), self.target_x - x_span),
+                        min(max(config.SPAWN_X_RANGE[1], self.target_x + 0.8), self.target_x + x_span),
                     )
                 )
                 # Orientation réaliste dans l'allée, avec 15 % de départs désaxés pour
@@ -445,10 +475,10 @@ class ContinuousParkingEnv(gym.Env):
                 if p > 0.3 and self.np_random.random() < 0.15:
                     theta = wrap_angle(float(self.np_random.uniform(-math.pi, math.pi)))
                 else:
-                    if x < config.TARGET_X - 0.5:
+                    if x < self.target_x - 0.5:
                         # Vient de la gauche : entre horizontal (0) et face à la rangée (pi/2)
                         base_theta = 0.25 * math.pi
-                    elif x > config.TARGET_X + 0.5:
+                    elif x > self.target_x + 0.5:
                         # Vient de la droite : entre face à la rangée (pi/2) et horizontal gauche (pi)
                         base_theta = 0.75 * math.pi
                     else:
@@ -461,7 +491,7 @@ class ContinuousParkingEnv(gym.Env):
             car_poly = create_oriented_car_polygon(x, y, theta)
             if not self._check_collision(car_poly):
                 return x, y, theta
-        return 8.0, 5.5, math.pi / 2.0
+        return self.target_x, 5.5, math.pi / 2.0
 
     def reset(
         self,
@@ -471,6 +501,29 @@ class ContinuousParkingEnv(gym.Env):
     ) -> Tuple[np.ndarray, Dict[str, Any]]:
         """Réinitialise l'environnement pour un nouvel essai de stationnement."""
         super().reset(seed=seed)
+
+        # Changement de place libre : imposée par options ou tirée au hasard
+        nouvelle_cible = None
+        if options and options.get("target_x") is not None:
+            nouvelle_cible = float(options["target_x"])
+        elif self.cible_aleatoire:
+            nouvelle_cible = float(self.np_random.choice(SLOTS_X))
+        if nouvelle_cible is not None:
+            self.target_x = nouvelle_cible
+        if self.places_aleatoires:
+            # Chaque place voisine est occupée avec une chance sur 0,7
+            self.places_occupees = [x for x in SLOTS_X if self.np_random.random() < 0.7]
+        else:
+            self.places_occupees = list(SLOTS_X)
+        self.plots_xy = []
+        if self.plots_aleatoires:
+            for _ in range(int(self.np_random.integers(0, 3))):
+                px = float(self.np_random.uniform(2.0, 14.0))
+                py = float(self.np_random.uniform(3.0, 9.0))
+                # Pas de plot juste devant la place visée, sinon elle devient inaccessible
+                if abs(px - self.target_x) > 1.8 or py < 6.5:
+                    self.plots_xy.append((px, py))
+        self._build_parking_geometry()
 
         if options and all(k in options for k in ("x", "y", "theta")):
             self.x = float(options["x"])
@@ -702,7 +755,7 @@ class ContinuousParkingEnv(gym.Env):
         ax.fill(tx, ty, color="#2ecc71", alpha=0.28, edgecolor="#27ae60", linewidth=2, zorder=1)
 
         # Voitures déjà garées
-        for pcar in self.parked_cars:
+        for pcar in self.parked_cars + self.plots:
             px, py = pcar.exterior.xy
             ax.fill(px, py, color="#5c6bc0", edgecolor="#c5cae9", linewidth=1.2, zorder=3)
 

@@ -4,12 +4,14 @@ Entraînement complet depuis zéro avec la récompense finale (B), à lancer sur
 Usage (depuis la racine du projet) :
     .venv\\Scripts\\python train_zero.py                 -> 3 millions de pas, modèle models/ppo_zero_dlp.zip
     .venv\\Scripts\\python train_zero.py 1000000 essai   -> autre nombre de pas, models/ppo_zero_essai.zip
+    .venv\\Scripts\\python train_zero.py 1000000 essai reglages.json -> récompense et places lues dans un fichier
+      (c'est ce que fait le bouton de réentraînement de l'interface Streamlit)
 
 La récompense est celle de l'environnement par défaut : config.py + data/penalties.json
 (multiplicateurs STATS19 et réglages Dragon Lake Parking). Le modèle de référence n'est pas écrasé,
 et les sauvegardes intermédiaires vont dans models/zero_<nom>/.
 """
-import os, sys, time, warnings
+import json, os, sys, time, warnings
 from collections import deque
 warnings.filterwarnings("ignore")
 
@@ -27,13 +29,23 @@ from env.parking_env import ContinuousParkingEnv
 P_DEPART_DOS = 0.25   # part des départs dos à la place
 
 
-def make_env(rank, seed=0):
+def make_env(rank, seed=0, reglages=None):
     def _init():
-        env = ContinuousParkingEnv(p_depart_dos=P_DEPART_DOS)
+        r = dict(reglages or {})
+        r.setdefault("p_depart_dos", P_DEPART_DOS)
+        env = ContinuousParkingEnv(**r)
         env = Monitor(env, info_keywords=("is_success",))
         env.reset(seed=seed + rank)
         return env
     return _init
+
+
+def ecrire_progression(dossier, pas, total, curriculum, reussite, reste_min, termine):
+    """Petit fichier lu par l'interface Streamlit pour afficher l'avancement."""
+    with open(os.path.join(dossier, "progression.json"), "w", encoding="utf-8") as f:
+        json.dump({"pas": int(pas), "total": int(total), "curriculum": round(curriculum, 3),
+                   "reussite": round(reussite, 3), "reste_min": round(reste_min, 1),
+                   "termine": termine}, f)
 
 
 class Suivi(BaseCallback):
@@ -58,6 +70,8 @@ class Suivi(BaseCallback):
             self.dernier_affichage = self.num_timesteps
             vit = self.num_timesteps / (time.time() - self.t0)
             reste = (self.total - self.num_timesteps) / max(vit, 1) / 60
+            ecrire_progression(self.dossier, self.num_timesteps, self.total, prog,
+                               float(np.mean(self.succes)) if self.succes else 0.0, reste, False)
             print(f"{self.num_timesteps:>9,} pas | curriculum {prog:.2f} | réussite {np.mean(self.succes) if self.succes else 0:.0%} "
                   f"| récompense {np.mean(self.recomp) if self.recomp else 0:7.1f} | {vit:,.0f} pas/s | reste ~{reste:.0f} min", flush=True)
         if self.num_timesteps - self.derniere_sauvegarde >= 500_000:
@@ -69,14 +83,23 @@ class Suivi(BaseCallback):
 if __name__ == "__main__":
     total = int(sys.argv[1]) if len(sys.argv) > 1 else 3_000_000
     nom = sys.argv[2] if len(sys.argv) > 2 else "dlp"
+    # poids optionnels : marge de sécurité puis vitesse près des voitures (ex : -2 -2)
+    reglages = {}
+    if len(sys.argv) > 3 and sys.argv[3].endswith(".json"):
+        with open(sys.argv[3], encoding="utf-8") as f:
+            reglages = json.load(f)
+    else:
+        if len(sys.argv) > 3: reglages["penalty_safety_margin"] = float(sys.argv[3])
+        if len(sys.argv) > 4: reglages["penalty_speed_near"] = float(sys.argv[4])
     n_envs = max(2, min(12, (os.cpu_count() or 4) - 2))
     torch.set_num_threads(1)
     dossier = os.path.join("models", f"zero_{nom}"); os.makedirs(dossier, exist_ok=True)
-    e = ContinuousParkingEnv()
+    e = ContinuousParkingEnv(**{k: v for k, v in reglages.items() if k != "p_depart_dos"})
+    ecrire_progression(dossier, 0, total, 0.0, 0.0, 0.0, False)
     print(f"{n_envs} environnements en parallèle, {total:,} pas -> models/ppo_zero_{nom}.zip", flush=True)
     print(f"récompense : volant {e.penalty_steer_change}, marge {e.penalty_safety_margin}, vitesse près des voitures {e.penalty_speed_near}", flush=True)
 
-    venv = VecNormalize(SubprocVecEnv([make_env(i) for i in range(n_envs)]),
+    venv = VecNormalize(SubprocVecEnv([make_env(i, reglages=reglages) for i in range(n_envs)]),
                         norm_obs=False, norm_reward=True, clip_reward=10.0, gamma=config.GAMMA)
     model = PPO("MlpPolicy", venv, learning_rate=3e-4, n_steps=1024, batch_size=256, n_epochs=10,
                 gamma=config.GAMMA, gae_lambda=0.95, ent_coef=0.0, seed=0, device="cpu", verbose=0,
@@ -87,4 +110,5 @@ if __name__ == "__main__":
     pd.DataFrame(cb.historique, columns=["pas", "recompense", "succes"]).to_csv(
         os.path.join("models", f"historique_zero_{nom}.csv"), index=False)
     venv.close()
+    ecrire_progression(dossier, total, total, 1.0, float(np.mean(cb.succes)) if cb.succes else 0.0, 0.0, True)
     print(f"Terminé : models/ppo_zero_{nom}.zip", flush=True)

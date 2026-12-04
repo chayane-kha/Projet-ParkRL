@@ -1,0 +1,15 @@
+{
+  "reward_parked": 100.0,
+  "penalty_collision": -150.0,
+  "reward_distance_factor": 1.5,
+  "penalty_step": -0.05,
+  "penalty_reverse": 0.0,
+  "penalty_steer_change": 0.0,
+  "penalty_safety_margin": -1.0,
+  "penalty_speed_near": -2.0,
+  "p_depart_dos": 0.25,
+  "cible_aleatoire": true,
+  "places_aleatoires": true,
+  "plots_aleatoires": true,
+  "departs_partout": true
+}
