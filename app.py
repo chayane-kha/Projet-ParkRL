@@ -47,14 +47,15 @@ from env.parking_env import SLOTS_X, ContinuousParkingEnv, create_oriented_car_p
 RACINE = Path(__file__).resolve().parent
 DOSSIER_MODELES = RACINE / "models"
 
-# Les 4 modèles qui retracent le projet (les noms de fichiers restent ceux utilisés par le notebook)
+# Les modèles qui retracent le projet (les noms de fichiers restent ceux utilisés par le notebook)
 MODELES_DU_PROJET = {
     "ppo_parking_default_ORIGINAL.zip": "1. Modèle de départ (Chayane) : marche arrière pénalisée",
     "ppo_zero_B.zip": "2. Réentraîné sans pénalité de marche arrière, avec marge de sécurité et départs dos",
     "ppo_zero_dlp.zip": "3. + Pénalité de vitesse Dragon Lake, poids -0,5",
-    "ppo_zero_dlp_fort.zip": "4. Modèle final : pénalités Dragon Lake renforcées, poids -2",
+    "ppo_zero_dlp_fort.zip": "4. Pénalités Dragon Lake renforcées (place du milieu uniquement)",
+    "ppo_zero_universel.zip": "5. Modèle universel (défaut) : toutes les places & départs partout",
 }
-MODELE_PAR_DEFAUT = DOSSIER_MODELES / "ppo_zero_dlp_fort.zip"
+MODELE_PAR_DEFAUT = DOSSIER_MODELES / "ppo_zero_universel.zip"
 OPTIONS_PARKING = {
     "cible_aleatoire": "toutes les places",
     "places_aleatoires": "places voisines vides au hasard",
@@ -974,9 +975,8 @@ def main() -> None:
                 st.session_state.depart = None
                 _nouvel_essai()
             st.caption(
-                "Les curseurs ne proposent que des positions sans collision. Les modèles 1 à 4 ont été entraînés "
-                "sur la place du milieu, toujours avec les mêmes voitures : les autres réglages servent à tester "
-                "s'ils généralisent, ou à entraîner un nouveau modèle dans l'onglet ⚙️."
+                "Les curseurs ne proposent que des positions sans collision. Le modèle 5 (par défaut) est entraîné "
+                "sur toutes les places et depuis n'importe quel départ ; les modèles 1 à 4 ont été entraînés sur la place du milieu."
             )
 
         env: ContinuousParkingEnv = st.session_state.env
@@ -999,7 +999,7 @@ def main() -> None:
             _nouvel_essai()
 
         if btn_step and not st.session_state.done:
-            action = agent.predict(st.session_state.obs, deterministic=False)
+            action = agent.predict(st.session_state.obs, deterministic=(env.idle_steps < 5))
             obs, _, terminated, truncated, info = env.step(action)
             st.session_state.obs = obs
             st.session_state.info = info
@@ -1043,7 +1043,7 @@ def main() -> None:
             ]
 
             while not st.session_state.done:
-                action = agent.predict(st.session_state.obs, deterministic=False)
+                action = agent.predict(st.session_state.obs, deterministic=(env.idle_steps < 5))
                 obs, _, terminated, truncated, info = env.step(action)
                 st.session_state.obs = obs
                 st.session_state.info = info

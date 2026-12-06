@@ -427,7 +427,7 @@ class ContinuousParkingEnv(gym.Env):
         - progress = 1.0 : allée complète (gauche, centre, droite) avec orientations réalistes.
         """
         p = self.curriculum_progress
-        if self.departs_partout and self.np_random.random() < 0.5 * p:
+        if self.departs_partout and self.np_random.random() < 0.65 * p:
             # N'importe où dans l'allée, dans n'importe quel sens
             for _ in range(50):
                 x = float(self.np_random.uniform(1.8, self.width - 1.8))

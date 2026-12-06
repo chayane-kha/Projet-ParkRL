@@ -91,9 +91,13 @@ if __name__ == "__main__":
     else:
         if len(sys.argv) > 3: reglages["penalty_safety_margin"] = float(sys.argv[3])
         if len(sys.argv) > 4: reglages["penalty_speed_near"] = float(sys.argv[4])
-    n_envs = max(2, min(12, (os.cpu_count() or 4) - 2))
+    n_envs = max(2, min(16, (os.cpu_count() or 4) - 2))
     torch.set_num_threads(1)
     dossier = os.path.join("models", f"zero_{nom}"); os.makedirs(dossier, exist_ok=True)
+    # Paramètres PPO optionnels (non passés à ContinuousParkingEnv)
+    net_width = int(reglages.pop("net_width", 128))
+    ent_coef = float(reglages.pop("ent_coef", 0.0))
+    lr_start = float(reglages.pop("learning_rate", 3e-4))
     e = ContinuousParkingEnv(**{k: v for k, v in reglages.items() if k != "p_depart_dos"})
     ecrire_progression(dossier, 0, total, 0.0, 0.0, 0.0, False)
     print(f"{n_envs} environnements en parallèle, {total:,} pas -> models/ppo_zero_{nom}.zip", flush=True)
@@ -101,9 +105,10 @@ if __name__ == "__main__":
 
     venv = VecNormalize(SubprocVecEnv([make_env(i, reglages=reglages) for i in range(n_envs)]),
                         norm_obs=False, norm_reward=True, clip_reward=10.0, gamma=config.GAMMA)
-    model = PPO("MlpPolicy", venv, learning_rate=3e-4, n_steps=1024, batch_size=256, n_epochs=10,
-                gamma=config.GAMMA, gae_lambda=0.95, ent_coef=0.0, seed=0, device="cpu", verbose=0,
-                policy_kwargs=dict(net_arch=dict(pi=[128, 128], vf=[128, 128]), log_std_init=-0.4))
+    lr_schedule = (lambda frac: lr_start * max(0.15, frac)) if net_width > 128 else lr_start
+    model = PPO("MlpPolicy", venv, learning_rate=lr_schedule, n_steps=1024, batch_size=256, n_epochs=10,
+                gamma=config.GAMMA, gae_lambda=0.95, ent_coef=ent_coef, seed=0, device="cpu", verbose=0,
+                policy_kwargs=dict(net_arch=dict(pi=[net_width, net_width], vf=[net_width, net_width]), log_std_init=-0.4))
     cb = Suivi(total, dossier)
     model.learn(total_timesteps=total, callback=cb)
     model.save(os.path.join("models", f"ppo_zero_{nom}.zip"))
